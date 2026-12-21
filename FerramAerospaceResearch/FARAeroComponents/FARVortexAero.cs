@@ -49,7 +49,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
         /// Calculates the effective Aspect Ratio multiplier and Oswald efficiency boost provided by a winglet.
         /// Uses Whitcomb's semi-empirical winglet formulation:
         /// Delta AR_eff = 1.8 * (h_winglet / b_wing) * sin(cantAngle)
-        /// Delta e = 0.12 * sin(cantAngle)
+        /// Delta e = 0.14 * sin(cantAngle) * (h_over_b / 0.15)
         /// </summary>
         public static void CalculateWingletEffect(
             double wingletSpan,
@@ -81,37 +81,60 @@ namespace FerramAerospaceResearch.FARAeroComponents
             oswaldEfficiencyMultiplier = 1.0 + deltaE;
         }
 
-        /// <summary>
-        /// Calculates the Polhamus vortex lift coefficient factor Kv based on sweep angle and Mach number.
-        /// In the suction analogy, the leading-edge suction that would exist in attached flow
-        /// is rotated 90 degrees to act normal to the upper surface.
-        /// </summary>
-        public static double CalculateKv(double sweepRad, double mach)
+        private static double SmoothStep(double edge0, double edge1, double x)
         {
-            double cosSweep = Math.Cos(sweepRad);
-            double sinSweep = Math.Sin(sweepRad);
-
-            // Compressibility adjustment for swept leading edges
-            double mTerm = 1.0 - (mach * mach * sinSweep * sinSweep);
-            if (mTerm < 0.05)
-                mTerm = 0.05;
-
-            // Theoretical Polhamus suction factor: Kv = pi * cos(Lambda) / sqrt(1 - M^2 * sin^2(Lambda))
-            double kv = (Math.PI * cosSweep) / Math.Sqrt(mTerm);
-
-            // Cap at realistic physical maximum for slender wings
-            return Math.Min(kv, 3.8);
+            double t = Math.Max(0.0, Math.Min(1.0, (x - edge0) / (edge1 - edge0)));
+            return t * t * (3.0 - 2.0 * t);
         }
 
         /// <summary>
-        /// Calculates the potential lift slope factor Kp for a low-aspect-ratio slender surface (Helmbold formula).
+        /// Calculates the Polhamus vortex lift coefficient factor Kv based on sweep angle and Mach number.
+        /// Slender deltas approach ~pi at low speed; vortex lift fades smoothly as M * cos(sweep) approaches 1.
+        /// </summary>
+        public static double CalculateKv(double sweepRad, double mach)
+        {
+            double absSweep = Math.Abs(sweepRad);
+            double cosSweep = Math.Cos(absSweep);
+            double sinSweep = Math.Sin(absSweep);
+
+            // Slender delta baseline ~ pi, scaled by sin(sweep) so unswept wings have minimal vortex lift
+            double baseKv = Math.PI * (0.35 + 0.65 * sinSweep);
+
+            // Leading-edge normal Mach number: M_n = M * cos(sweep)
+            // As M_n approaches 1.0, the leading edge becomes supersonic and leading-edge vortex lift fades
+            double mn = Math.Abs(mach) * cosSweep;
+            double fade = 1.0 - SmoothStep(0.75, 1.05, mn);
+
+            return baseKv * fade;
+        }
+
+        /// <summary>
+        /// Calculates the potential lift slope factor Kp:
+        /// Subsonic uses Helmbold: pi*AR / (1 + sqrt(1 + (beta*AR/2)^2)), beta = sqrt(1 - M^2).
+        /// Supersonic uses Ackeret 4/sqrt(M^2 - 1) (bounded by slender-wing limit), with a continuous transonic blend.
         /// </summary>
         public static double CalculateKp(double aspectRatio, double mach)
         {
-            double ar2 = Math.Max(0.1, aspectRatio * 0.5);
-            double mTerm = 1.0 - (mach * mach);
-            double denom = Math.Sqrt(Math.Max(0.04, mTerm + ar2 * ar2));
-            return (Math.PI * ar2) / denom;
+            double ar = Math.Max(0.1, aspectRatio);
+            double m = Math.Abs(mach);
+
+            // Subsonic Helmbold
+            double betaSub = Math.Sqrt(Math.Max(0.0, 1.0 - m * m));
+            double halfBetaAr = 0.5 * betaSub * ar;
+            double kpSub = (Math.PI * ar) / (1.0 + Math.Sqrt(1.0 + halfBetaAr * halfBetaAr));
+
+            if (m <= 0.85)
+                return kpSub;
+
+            // Supersonic Ackeret (bounded at low supersonic Mach by slender-wing pi*AR/2)
+            double betaSup = Math.Sqrt(Math.Max(0.25, m * m - 1.0));
+            double kpSup = Math.Min(4.0 / betaSup, Math.PI * ar * 0.5);
+
+            if (m >= 1.25)
+                return kpSup;
+
+            double blend = SmoothStep(0.85, 1.25, m);
+            return kpSub * (1.0 - blend) + kpSup * blend;
         }
 
         /// <summary>
@@ -121,8 +144,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
         /// </summary>
         public static double CalculateBurstAoA(double sweepRad, double mach)
         {
-            double sweepDeg = sweepRad * (180.0 / Math.PI);
-            // Empirical baseline: for 60° sweep ~ 33° burst; for 75° sweep ~ 42° burst.
+            double sweepDeg = Math.Abs(sweepRad) * (180.0 / Math.PI);
+            // Empirical baseline at M=0: 18 + 0.35*sweepDeg (60° -> 39°, 75° -> 44.25°).
             double baseBurstDeg = 18.0 + 0.35 * sweepDeg;
 
             // Transonic Mach compression lowers burst threshold
@@ -147,7 +170,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         /// <summary>
         /// Computes Polhamus non-linear aerodynamic coefficients for a strake / LERX.
-        /// Normal force: Cn = Kp * sin(alpha) * cos^2(alpha) + Kv * sin^2(alpha) * cos(alpha)
+        /// Normal force: Cn = Kp * sin(alpha) * cos(alpha) + Kv * sin^2(alpha)
         /// Lift: Cl = Cn * cos(alpha)
         /// Induced Drag: Cdi = Cn * sin(alpha)
         /// </summary>
@@ -177,9 +200,9 @@ namespace FerramAerospaceResearch.FARAeroComponents
             // As vortex breaks down, suction lift collapses
             double effectiveKv = kv * (1.0 - 0.75 * burstFraction);
 
-            // Normal force decomposition
-            double cnPotential = kp * sinAoA * cosAoA * cosAoA;
-            double cnVortex = effectiveKv * sinAoA * sinAoA * cosAoA;
+            // Normal force decomposition: CN = Kp*sin(a)*cos(a) + Kv*sin^2(a)
+            double cnPotential = kp * sinAoA * cosAoA;
+            double cnVortex = effectiveKv * sinAoA * sinAoA;
             double cnTotal = cnPotential + cnVortex;
 
             // Wind axes
@@ -238,13 +261,30 @@ namespace FerramAerospaceResearch.FARAeroComponents
             double h_over_b = Math.Max(0.02, altitudeAboveGround / wingSpan);
 
             // Wieselsberger ground effect induced drag reduction formula:
-            // sigma = 16 * (h/b)^2 / (1 + 16 * (h/b)^2)
-            double hbSq16 = 16.0 * h_over_b * h_over_b;
-            dragFactor = hbSq16 / (1.0 + hbSq16);
+            // x = (16 * h/b)^2, sigma = x / (1 + x)
+            double x = 16.0 * h_over_b;
+            double xSq = x * x;
+            dragFactor = xSq / (1.0 + xSq);
             dragFactor = Math.Min(1.0, Math.Max(0.15, dragFactor));
 
             // Lift slope augmentation from reduced downwash
             liftSlopeMultiplier = 1.0 + (1.0 - dragFactor) * 0.22;
+        }
+
+        private static double CalculateHingeCompressibilityFactor(double mach)
+        {
+            double m = Math.Abs(mach);
+            if (m <= 0.8)
+                return 1.0 / Math.Sqrt(1.0 - m * m);
+
+            if (m >= 1.25)
+                return 1.0 / Math.Sqrt(Math.Max(0.25, m * m - 1.0));
+
+            // Continuous transonic blend between M=0.8 (1.667) and M=1.25 (1.333)
+            double fSub = 1.0 / Math.Sqrt(1.0 - 0.8 * 0.8);
+            double fSup = 1.0 / Math.Sqrt(1.25 * 1.25 - 1.0);
+            double t = SmoothStep(0.8, 1.25, m);
+            return fSub * (1.0 - t) + fSup * t;
         }
 
         /// <summary>
@@ -273,10 +313,7 @@ namespace FerramAerospaceResearch.FARAeroComponents
             if (q_Pa <= 1.0 || surfaceArea <= 0.001 || chord <= 0.01)
                 return 0.0;
 
-            // Compressibility Prandtl-Glauert factor for subsonic/transonic hinge slope
-            double prandtl = mach < 0.9 ? 1.0 / Math.Sqrt(Math.Max(0.2, 1.0 - mach * mach)) : 1.35;
-            if (mach > 1.2)
-                prandtl = 1.0 / Math.Sqrt(Math.Max(0.2, mach * mach - 1.0));
+            double prandtl = CalculateHingeCompressibilityFactor(mach);
 
             // Standard NACA empirical hinge moment derivative:
             // Ch_delta ~ -0.45 * prandtl, Ch_alpha ~ -0.20 * prandtl
@@ -291,7 +328,8 @@ namespace FerramAerospaceResearch.FARAeroComponents
 
         /// <summary>
         /// Calculates the dynamic blowback allowable deflection limit given available actuator torque.
-        /// When aero hinge moment equals actuator max torque capacity, deflection cannot exceed this limit.
+        /// Solves |delta_max| = (maxTorque/(q*S*c) - Ch_alpha*|alpha|) / Ch_delta,
+        /// clamped between 0 and |desiredDeflectionDeg|, preserving sign.
         /// </summary>
         /// <param name="desiredDeflectionDeg">Pilot/SAS commanded deflection in degrees</param>
         /// <param name="dynamicPressurekPa">Dynamic pressure in kPa</param>
@@ -312,24 +350,31 @@ namespace FerramAerospaceResearch.FARAeroComponents
             double maxTorqueNm,
             out double blowbackRatio)
         {
-            if (Math.Abs(desiredDeflectionDeg) < 0.01 || maxTorqueNm <= 0.0)
+            double absDesiredDeg = Math.Abs(desiredDeflectionDeg);
+            if (absDesiredDeg < 0.01 || maxTorqueNm <= 0.0)
             {
                 blowbackRatio = 1.0;
                 return desiredDeflectionDeg;
             }
 
-            double desiredRad = desiredDeflectionDeg * (Math.PI / 180.0);
-            double requiredTorque = CalculateHingeMoment(dynamicPressurekPa, surfaceArea, chord, aoaRad, desiredRad, mach);
-
-            if (requiredTorque <= maxTorqueNm)
+            double q_Pa = dynamicPressurekPa * 1000.0;
+            if (q_Pa <= 1.0 || surfaceArea <= 0.001 || chord <= 0.01)
             {
                 blowbackRatio = 1.0;
                 return desiredDeflectionDeg;
             }
 
-            // Actuator torque is exceeded: surface blows back until aero hinge moment matches actuator torque
-            blowbackRatio = Math.Max(0.05, maxTorqueNm / requiredTorque);
-            return desiredDeflectionDeg * blowbackRatio;
+            double prandtl = CalculateHingeCompressibilityFactor(mach);
+            double ch_delta = 0.45 * prandtl;
+            double ch_alpha = 0.20 * prandtl;
+
+            double chMax = maxTorqueNm / (q_Pa * surfaceArea * chord);
+            double maxDeltaRad = (chMax - ch_alpha * Math.Abs(aoaRad)) / ch_delta;
+            double maxDeltaDeg = maxDeltaRad * (180.0 / Math.PI);
+
+            double clampedDeg = Math.Max(0.0, Math.Min(absDesiredDeg, maxDeltaDeg));
+            blowbackRatio = clampedDeg / absDesiredDeg;
+            return Math.Sign(desiredDeflectionDeg) * clampedDeg;
         }
 
         /// <summary>
@@ -378,60 +423,76 @@ namespace FerramAerospaceResearch.FARAeroComponents
             double normalMach = mach * Math.Cos(sweepRad);
 
             // Maximum wedge angle before shock detachment (theta_max approximation for gamma=1.4)
-            // Generous detachment corridor: up to 35-45 degrees
             double thetaMaxRad = Math.Max(30.0 * (Math.PI / 180.0), 45.0 * (Math.PI / 180.0) * (1.0 - 1.0 / (mach * mach)));
 
-            // Shock attachment:
-            // Swept supersonic/hypersonic leading edge with AoA within theta_max
-            double sinMachAngle = 1.0 / mach;
-            double cosSweep = Math.Cos(sweepRad);
-            shockAttached = (cosSweep >= sinMachAngle * 0.55) && (absAoA <= thetaMaxRad);
+            // Shock attachment: leading-edge normal Mach >= 0.55 (relaxed supersonic LE) and AoA <= thetaMax
+            shockAttached = (normalMach >= 0.55) && (absAoA <= thetaMaxRad);
 
             const double gamma = 1.4;
 
-            if (shockAttached)
+            // Attached compression-lift branch
+            double mTheta = mach * Math.Max(0.01, absAoA);
+            double betaOverTheta = ((gamma + 1.0) / 4.0) + Math.Sqrt(Math.Pow((gamma + 1.0) / 4.0, 2) + 1.0 / Math.Max(0.01, mTheta * mTheta));
+            double betaRad = Math.Min(Math.PI * 0.48, absAoA * betaOverTheta);
+            double m1n = Math.Max(1.0, mach * Math.Sin(betaRad));
+            double pRatioLower = 1.0 + (2.0 * gamma / (gamma + 1.0)) * (m1n * m1n - 1.0);
+            double cpLower = (2.0 / (gamma * mach * mach)) * (pRatioLower - 1.0);
+            double cpUpper = -Math.Min(2.0 / (gamma * mach * mach), 0.5 * cpLower);
+            double deltaCp = cpLower - cpUpper;
+            const double entrapmentFactor = 0.90;
+
+            double clAttached = deltaCp * Math.Cos(absAoA) * entrapmentFactor * signAoA;
+            double tareWaveDrag = 0.003 / Math.Sqrt(Math.Max(1.0, mach));
+            double cdAttached = (deltaCp * Math.Sin(absAoA) * entrapmentFactor) + tareWaveDrag;
+
+            // Detached Newtonian spillage branch
+            double sinAoA = Math.Sin(absAoA);
+            double cpNewtonian = 2.0 * sinAoA * sinAoA;
+            double clNewtonian = cpNewtonian * Math.Cos(absAoA) * signAoA;
+            double cdNewtonian = cpNewtonian * sinAoA;
+
+            // Smoothly blend between attached and Newtonian branches across detachment boundaries
+            double machAttachBlend = SmoothStep(0.45, 0.65, normalMach);
+            double aoaAttachBlend = 1.0 - SmoothStep(thetaMaxRad * 0.90, thetaMaxRad * 1.10, absAoA);
+            double attachWeight = machAttachBlend * aoaAttachBlend;
+
+            clCompression = clAttached * attachWeight + clNewtonian * (1.0 - attachWeight);
+            cdWave = cdAttached * attachWeight + cdNewtonian * (1.0 - attachWeight);
+        }
+
+        /// <summary>
+        /// Calculates the induced slipstream velocity increment (m/s) from Actuator Disk Theory
+        /// for a propeller or jet engine, plus the effective dynamic pressure multiplier on a
+        /// downstream wing/control surface.
+        /// </summary>
+        public static void CalculatePropwashEffect(
+            double thrustNewtons,
+            double airDensity,
+            double diskArea,
+            double freestreamSpeed,
+            double immersionFactor,
+            out double slipstreamSpeed,
+            out double qMultiplier)
+        {
+            if (thrustNewtons <= 1.0 || airDensity <= 0.001 || diskArea <= 0.05 || immersionFactor <= 0.001)
             {
-                // Oblique shock wave angle beta approximation using theta-beta-M relation:
-                // For supersonic/hypersonic slender wedge: (beta / theta) ~ (gamma + 1)/2 + sqrt(((gamma+1)/2)^2 + (1/(M*theta))^2)
-                double mTheta = mach * Math.Max(0.01, absAoA);
-                double betaOverTheta = ((gamma + 1.0) / 4.0) + Math.Sqrt(Math.Pow((gamma + 1.0) / 4.0, 2) + 1.0 / Math.Max(0.01, mTheta * mTheta));
-                double betaRad = Math.Min(Math.PI * 0.48, absAoA * betaOverTheta);
-
-                // Normal Mach ahead of oblique shock
-                double m1n = mach * Math.Sin(betaRad);
-                m1n = Math.Max(1.0, m1n);
-
-                // Post-shock pressure ratio (Rankine-Hugoniot):
-                // p2/p1 = 1 + (2*gamma/(gamma+1)) * (M1n^2 - 1)
-                double pRatioLower = 1.0 + (2.0 * gamma / (gamma + 1.0)) * (m1n * m1n - 1.0);
-
-                // Lower surface pressure coefficient: Cp_lower = (2 / (gamma * M^2)) * (p2/p1 - 1)
-                double cpLower = (2.0 / (gamma * mach * mach)) * (pRatioLower - 1.0);
-
-                // Upper surface is in Prandtl-Meyer expansion fan (shielded shadow zone)
-                // At high Mach, upper surface pressure rapidly approaches near-vacuum (Cp_upper -> -2 / (gamma * M^2))
-                double cpUpper = -Math.Min(2.0 / (gamma * mach * mach), 0.5 * cpLower);
-
-                // Net normal pressure coefficient: Delta Cp = Cp_lower - Cp_upper
-                double deltaCp = cpLower - cpUpper;
-
-                // Waverider entrapment factor: 3D tip spillage is diffused/blocked by the attached shock curtain.
-                const double entrapmentFactor = 0.90;
-
-                clCompression = deltaCp * Math.Cos(absAoA) * entrapmentFactor * signAoA;
-                // Wave drag is the pressure force component aligned with flow: Cdw = Delta Cp * sin(alpha)
-                double tareWaveDrag = 0.003 / Math.Sqrt(Math.Max(1.0, mach));
-                cdWave = (deltaCp * Math.Sin(absAoA) * entrapmentFactor) + tareWaveDrag;
+                slipstreamSpeed = freestreamSpeed;
+                qMultiplier = 1.0;
+                return;
             }
-            else
-            {
-                // Detached shock / shock spillage regime:
-                double sinAoA = Math.Sin(absAoA);
-                double cpNewtonian = 2.0 * sinAoA * sinAoA;
 
-                clCompression = cpNewtonian * Math.Cos(absAoA) * signAoA;
-                cdWave = cpNewtonian * sinAoA;
-            }
+            // Actuator disk theory: v_i = sqrt((v_inf/2)^2 + T / (2 * rho * A)) - v_inf/2
+            double halfV = freestreamSpeed * 0.5;
+            double vInduced = Math.Sqrt(halfV * halfV + thrustNewtons / (2.0 * airDensity * diskArea)) - halfV;
+
+            // Fully developed downstream slipstream is v_inf + 2 * v_i
+            double fullSlip = freestreamSpeed + 2.0 * vInduced;
+            slipstreamSpeed = freestreamSpeed + (fullSlip - freestreamSpeed) * immersionFactor;
+
+            double vRef = Math.Max(1.0, freestreamSpeed);
+            double ratio = slipstreamSpeed / vRef;
+            // Cap qMultiplier to prevent numerical spikes at near-zero freestream
+            qMultiplier = Math.Min(16.0, ratio * ratio);
         }
     }
 }

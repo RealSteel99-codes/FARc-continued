@@ -109,6 +109,9 @@ namespace ferram4
         [KSPField(isPersistant = false, guiActive = true, guiName = "Shock State")]
         public string shockStateDisplay = "None";
 
+        [KSPField(isPersistant = false, guiActive = true, guiName = "Propwash")]
+        public string propwashDisplay = "None";
+
         public bool IsStrake { get; private set; }
         public bool IsWinglet { get; set; }
         public bool IsWaverider { get; private set; }
@@ -741,6 +744,70 @@ namespace ferram4
             }
         }
 
+        private double CalculatePropwashMultiplier(double density, double freestreamSpeed)
+        {
+            if (vessel == null || vessel.parts == null)
+                return 1.0;
+
+            double maxQMult = 1.0;
+            Vector3d wingPos = AerodynamicCenter;
+
+            for (int i = 0; i < vessel.parts.Count; i++)
+            {
+                Part p = vessel.parts[i];
+                if (p == null)
+                    continue;
+
+                ModuleEngines engine = p.FindModuleImplementing<ModuleEngines>();
+                if (engine == null || !engine.EngineIgnited || engine.finalThrust <= 0.01f)
+                    continue;
+
+                Transform thrustXform = (engine.thrustTransforms != null && engine.thrustTransforms.Count > 0)
+                    ? engine.thrustTransforms[0]
+                    : p.partTransform;
+
+                if (thrustXform == null)
+                    continue;
+
+                // In KSP, thrustTransforms point exhaust along +forward
+                Vector3d exhaustDir = thrustXform.forward.normalized;
+                Vector3d toWing = wingPos - (Vector3d)thrustXform.position;
+
+                double axialDist = Vector3d.Dot(toWing, exhaustDir);
+                if (axialDist <= 0.0 || axialDist > 18.0)
+                    continue;
+
+                Vector3d radialVec = toWing - axialDist * exhaustDir;
+                double radialDist = radialVec.magnitude;
+
+                double diskRadius = 0.85;
+                double wakeRadius = diskRadius + 0.12 * axialDist;
+                if (radialDist >= wakeRadius)
+                    continue;
+
+                double immersion = 1.0 - (radialDist / wakeRadius);
+                // Smooth cosine-like falloff
+                immersion = immersion * immersion * (3.0 - 2.0 * immersion);
+
+                double diskArea = Math.PI * diskRadius * diskRadius;
+                double thrustNewtons = engine.finalThrust * 1000.0;
+
+                FerramAerospaceResearch.FARAeroComponents.FARVortexAero.CalculatePropwashEffect(
+                    thrustNewtons,
+                    density,
+                    diskArea,
+                    freestreamSpeed,
+                    immersion,
+                    out _,
+                    out double qMult);
+
+                if (qMult > maxQMult)
+                    maxQMult = qMult;
+            }
+
+            return maxQMult;
+        }
+
         //This version also updates the wing centroid
         public Vector3d CalculateForces(
             Vector3d velocity,
@@ -834,6 +901,26 @@ namespace ferram4
                 L = liftDirection * (Cl * S) * q;
                 //drag is parallel to velocity vector
                 D = -velocity_normalized * (Cd * S) * q;
+            }
+
+            if (HighLogic.LoadedSceneIsFlight && vessel != null && density > 0.001)
+            {
+                double propwashQMult = CalculatePropwashMultiplier(density, v_scalar);
+                if (propwashQMult > 1.005)
+                {
+                    L *= propwashQMult;
+                    // Induced/parasitic drag in slipstream scales more gently than lift due to Coanda circulation
+                    D *= 1.0 + (propwashQMult - 1.0) * 0.45;
+                    propwashDisplay = $"+{(propwashQMult - 1.0) * 100.0:F0}% q (Blown)";
+                }
+                else
+                {
+                    propwashDisplay = "None";
+                }
+            }
+            else
+            {
+                propwashDisplay = "None";
             }
 
             if (updateAeroArrows)

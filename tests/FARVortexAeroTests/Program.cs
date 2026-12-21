@@ -40,8 +40,8 @@ namespace FARVortexAeroTests
             Console.WriteLine("\n--- Testing Polhamus Suction Factors ---");
             double kv60 = FARVortexAero.CalculateKv(60.0 * Math.PI / 180.0, 0.3);
             double kv75 = FARVortexAero.CalculateKv(75.0 * Math.PI / 180.0, 0.3);
-            Assert(kv60 > 1.2 && kv60 < 2.5, "Kv for 60° sweep in expected range", $"Got {kv60:F3}");
-            Assert(kv75 > 0.5 && kv75 < kv60, "Kv for 75° sweep is less than 60° (slender leading edge suction projection)", $"Got {kv75:F3}");
+            Assert(kv60 >= 2.5 && kv60 <= 3.25, "Kv for 60° sweep near Polhamus ~pi range", $"Got {kv60:F3}");
+            Assert(kv75 > kv60 && kv75 <= 3.25, "Kv for slender 75° delta approaches pi", $"Got {kv75:F3}");
 
             // Test 3: Non-linear Vortex Lift Growth at Moderate-to-High Alpha
             Console.WriteLine("\n--- Testing Lift Polar Curves (Polhamus Analogy) ---");
@@ -94,13 +94,13 @@ namespace FARVortexAeroTests
 
             // Test 6: Ground Effect
             Console.WriteLine("\n--- Testing Ground Effect Equations ---");
-            FARVortexAero.CalculateGroundEffect(altitudeAboveGround: 2.0, wingSpan: 12.0,
+            FARVortexAero.CalculateGroundEffect(altitudeAboveGround: 0.6, wingSpan: 12.0,
                 out double dragFactorNear, out double liftSlopeNear);
             FARVortexAero.CalculateGroundEffect(altitudeAboveGround: 30.0, wingSpan: 12.0,
                 out double dragFactorHigh, out double liftSlopeHigh);
 
-            Assert(dragFactorNear < 0.6, "Induced drag is slashed near ground (h/b = 0.16)", $"Got dragFactor={dragFactorNear:F3}");
-            Assert(liftSlopeNear > 1.05, "Lift slope is boosted near ground", $"Got liftSlopeMultiplier={liftSlopeNear:F3}");
+            Assert(dragFactorNear < 0.45, "Induced drag is slashed near ground (h/b = 0.05)", $"Got dragFactor={dragFactorNear:F3}");
+            Assert(liftSlopeNear > 1.10, "Lift slope is boosted near ground", $"Got liftSlopeMultiplier={liftSlopeNear:F3}");
             Assert(Math.Abs(dragFactorHigh - 1.0) < 1e-4, "Induced drag returns to 100% in free flight (h/b > 1.5)", $"Got {dragFactorHigh}");
 
             // Test 7: Winglet Whitcomb Effect & Induced Drag Reduction
@@ -173,6 +173,76 @@ namespace FARVortexAeroTests
             Assert(!shockAttachedHigh, "Shock detaches when AoA exceeds maximum wedge shock angle", "Expected shockAttached = false");
             double ldDetached = clDetached / Math.Max(1e-4, cdDetached);
             Assert(ldDetached < 1.5, "Detached shock degrades into high-drag blunt flow (L/D < 1.5)", $"Got L/D = {ldDetached:F2}");
+
+            Console.WriteLine("\n--- Testing Propwash & Blown-Flap Slipstream ---");
+            // Low-speed STOL takeoff (v = 20 m/s, 15 kN thrust, sea level rho = 1.225, disk area ~ 2.27 m^2)
+            FARVortexAero.CalculatePropwashEffect(15000.0, 1.225, 2.27, 20.0, 1.0, out double slipLow, out double qMultLow);
+            Assert(slipLow > 40.0, "Propwash accelerates slipstream well above 20 m/s freestream", $"Got {slipLow:F1} m/s");
+            Assert(qMultLow > 3.0, "Low-speed propwash significantly boosts effective dynamic pressure", $"Got {qMultLow:F2}x q");
+
+            // High-speed cruise (v = 250 m/s): propwash increment is small
+            FARVortexAero.CalculatePropwashEffect(15000.0, 1.225, 2.27, 250.0, 1.0, out double slipHigh, out double qMultHigh);
+            Assert(qMultHigh < 1.2, "High-speed cruise propwash effect diminishes naturally", $"Got {qMultHigh:F2}x q");
+
+            Console.WriteLine("\n--- Testing Hand-Calculated Values & Continuity Sweeps ---");
+            // 1. Hand-calculated Helmbold Kp at AR=1.5, M=0.0:
+            // beta=1, halfBetaAr=0.75, pi*1.5 / (1 + sqrt(1 + 0.5625)) = 4.712389 / 2.25 = 2.094395
+            double kpHand = FARVortexAero.CalculateKp(1.5, 0.0);
+            Assert(Math.Abs(kpHand - 2.094395) < 1e-4, "Hand-calculated Helmbold Kp at AR=1.5, M=0", $"Got {kpHand:F6}");
+
+            // 2. Hand-calculated Ground Effect at h/b = 0.1:
+            // x = 16 * 0.1 = 1.6, x^2 = 2.56, factor = 2.56 / 3.56 = 0.719101
+            FARVortexAero.CalculateGroundEffect(1.0, 10.0, out double geHand, out _);
+            Assert(Math.Abs(geHand - (2.56 / 3.56)) < 1e-4, "Hand-calculated Ground Effect at h/b=0.1", $"Got {geHand:F6}");
+
+            // 3. Hand-calculated Blowback Deflection with Ch_alpha * |alpha| term:
+            // M=0 (prandtl=1), q=50 kPa -> q_Pa=50000, S=0.5, c=0.3 -> q*S*c = 7500
+            // maxTorque = 600 -> chMax = 600 / 7500 = 0.08
+            // aoa = 0.1 rad -> ch_alpha * |aoa| = 0.20 * 0.1 = 0.02
+            // maxDeltaRad = (0.08 - 0.02) / 0.45 = 0.133333 rad = 7.639437 deg
+            double blowHand = FARVortexAero.CalculateBlowbackDeflection(-20.0, 50.0, 0.5, 0.3, 0.1, 0.0, 600.0, out double ratioHand);
+            Assert(Math.Abs(blowHand - (-7.639437)) < 1e-3, "Hand-calculated Blowback solves Ch_delta*|delta| + Ch_alpha*|alpha|", $"Got {blowHand:F4}°");
+            Assert(blowHand < 0.0 && Math.Abs(ratioHand - (7.639437 / 20.0)) < 1e-3, "Blowback preserves negative sign and ratio", $"Got ratio={ratioHand:F4}");
+
+            // 4. Mach 0..5 sweep (step 0.05) for NaN, Inf, and discontinuous jumps
+            bool sweepClean = true;
+            string sweepMsg = "";
+            double prevKp = FARVortexAero.CalculateKp(1.2, 0.0);
+            double prevKv = FARVortexAero.CalculateKv(65.0 * Math.PI / 180.0, 0.0);
+            double prevHinge = FARVortexAero.CalculateHingeMoment(40.0, 0.5, 0.3, 0.05, 0.2, 0.0);
+            for (int mi = 1; mi <= 100; mi++)
+            {
+                double m = mi * 0.05;
+                double kp = FARVortexAero.CalculateKp(1.2, m);
+                double kv = FARVortexAero.CalculateKv(65.0 * Math.PI / 180.0, m);
+                double hinge = FARVortexAero.CalculateHingeMoment(40.0, 0.5, 0.3, 0.05, 0.2, m);
+                if (double.IsNaN(kp) || double.IsInfinity(kp) || Math.Abs(kp - prevKp) > 0.35)
+                { sweepClean = false; sweepMsg = $"Kp jump/NaN at M={m:F2}: {prevKp:F3}->{kp:F3}"; break; }
+                if (double.IsNaN(kv) || double.IsInfinity(kv) || Math.Abs(kv - prevKv) > 0.5)
+                { sweepClean = false; sweepMsg = $"Kv jump/NaN at M={m:F2}: {prevKv:F3}->{kv:F3}"; break; }
+                if (double.IsNaN(hinge) || double.IsInfinity(hinge) || Math.Abs(hinge - prevHinge) > 350.0)
+                { sweepClean = false; sweepMsg = $"Hinge jump/NaN at M={m:F2}: {prevHinge:F1}->{hinge:F1}"; break; }
+                prevKp = kp; prevKv = kv; prevHinge = hinge;
+            }
+            Assert(sweepClean, "Mach 0..5 sweep has no NaNs, spikes, or jumps", sweepMsg);
+
+            // 5. AoA -90..90 deg sweep (step 1 deg) for Strake & Waverider
+            bool aoaClean = true;
+            string aoaMsg = "";
+            FARVortexAero.CalculateStrakeAero(-90.0 * Math.PI / 180.0, 0.6, 1.2, 65.0 * Math.PI / 180.0, out double prevSCl, out double prevSCd, out _, out _);
+            FARVortexAero.CalculateWaveriderHypersonicAero(-90.0 * Math.PI / 180.0, 5.0, 68.0 * Math.PI / 180.0, out double prevWCl, out double prevWCd, out _);
+            for (int ai = -89; ai <= 90; ai++)
+            {
+                double aRad = ai * Math.PI / 180.0;
+                FARVortexAero.CalculateStrakeAero(aRad, 0.6, 1.2, 65.0 * Math.PI / 180.0, out double sCl, out double sCd, out _, out _);
+                FARVortexAero.CalculateWaveriderHypersonicAero(aRad, 5.0, 68.0 * Math.PI / 180.0, out double wCl, out double wCd, out _);
+                if (double.IsNaN(sCl) || double.IsNaN(sCd) || Math.Abs(sCl - prevSCl) > 0.25 || Math.Abs(sCd - prevSCd) > 0.25)
+                { aoaClean = false; aoaMsg = $"Strake jump/NaN at AoA={ai}°"; break; }
+                if (double.IsNaN(wCl) || double.IsNaN(wCd) || Math.Abs(wCl - prevWCl) > 0.25 || Math.Abs(wCd - prevWCd) > 0.25)
+                { aoaClean = false; aoaMsg = $"Waverider jump/NaN at AoA={ai}°"; break; }
+                prevSCl = sCl; prevSCd = sCd; prevWCl = wCl; prevWCd = wCd;
+            }
+            Assert(aoaClean, "AoA -90..90 deg sweep has no NaNs, spikes, or jumps", aoaMsg);
 
             Console.WriteLine("\n==================================================");
             if (failures == 0)
